@@ -602,3 +602,228 @@ WHEN NEW.DeviceID IS NOT NULL
 BEGIN
     SELECT RAISE(ABORT, 'Request site must match the device site');
 END;
+-- BR44: Starting the first installation moves its order to InProgress.
+CREATE TRIGGER installation_start_advances_order
+AFTER UPDATE OF InstallationStatus ON INSTALLATION
+WHEN OLD.InstallationStatus = 'Scheduled'
+ AND NEW.InstallationStatus = 'InProgress'
+BEGIN
+    UPDATE SALES_ORDER
+    SET OrderStatus = 'InProgress'
+    WHERE OrderID = NEW.OrderID
+      AND OrderStatus = 'Confirmed';
+END;
+-- BR44: Allowed order status changes
+CREATE TRIGGER order_status_transition_guard
+BEFORE UPDATE OF OrderStatus ON SALES_ORDER
+WHEN OLD.OrderStatus <> NEW.OrderStatus
+ AND NOT (
+    (OLD.OrderStatus = 'Draft' AND NEW.OrderStatus IN ('Confirmed', 'Cancelled'))
+ OR (OLD.OrderStatus = 'Confirmed' AND NEW.OrderStatus IN ('InProgress', 'Cancelled'))
+ OR (OLD.OrderStatus = 'InProgress' AND NEW.OrderStatus = 'Completed')
+ )
+BEGIN
+    SELECT RAISE(ABORT, 'Invalid order status change');
+END;
+
+-- BR16: Check the order before scheduling, moving, or rescheduling.
+CREATE TRIGGER installation_requires_open_order
+BEFORE INSERT ON INSTALLATION
+WHEN (SELECT OrderStatus FROM SALES_ORDER WHERE OrderID = NEW.OrderID)
+     NOT IN ('Confirmed', 'InProgress')
+BEGIN
+    SELECT RAISE(ABORT, 'BR16: Installation requires a Confirmed or InProgress order');
+END;
+
+CREATE TRIGGER installation_move_requires_open_order
+BEFORE UPDATE OF OrderID ON INSTALLATION
+WHEN (SELECT OrderStatus FROM SALES_ORDER WHERE OrderID = NEW.OrderID)
+     NOT IN ('Confirmed', 'InProgress')
+BEGIN
+    SELECT RAISE(ABORT, 'BR16: Move requires a Confirmed or InProgress order');
+END;
+
+CREATE TRIGGER installation_reschedule_requires_open_order
+BEFORE UPDATE OF ScheduledAt ON INSTALLATION
+WHEN OLD.ScheduledAt <> NEW.ScheduledAt
+ AND (SELECT OrderStatus FROM SALES_ORDER WHERE OrderID = NEW.OrderID)
+     NOT IN ('Confirmed', 'InProgress')
+BEGIN
+    SELECT RAISE(ABORT, 'BR16: Rescheduling requires a Confirmed or InProgress order');
+END;
+-- BR44: Installation lifecycle
+CREATE TRIGGER installation_starts_as_scheduled
+BEFORE INSERT ON INSTALLATION
+WHEN NEW.InstallationStatus <> 'Scheduled' OR NEW.CompletedAt IS NOT NULL
+BEGIN
+    SELECT RAISE(ABORT, 'A new installation must begin as Scheduled');
+END;
+
+CREATE TRIGGER installation_status_guard
+BEFORE UPDATE OF InstallationStatus ON INSTALLATION
+WHEN OLD.InstallationStatus <> NEW.InstallationStatus
+ AND NOT (
+    (OLD.InstallationStatus = 'Scheduled' AND NEW.InstallationStatus IN ('InProgress', 'Cancelled'))
+ OR (OLD.InstallationStatus = 'InProgress' AND NEW.InstallationStatus = 'Completed')
+ )
+BEGIN
+    SELECT RAISE(ABORT, 'Invalid installation status change');
+END;
+-- BR21: Check the assigned team before starting an installation.
+CREATE TRIGGER installation_start_requires_team
+BEFORE UPDATE OF InstallationStatus ON INSTALLATION
+WHEN OLD.InstallationStatus <> 'InProgress'
+ AND NEW.InstallationStatus = 'InProgress'
+ AND (
+    NOT EXISTS (
+        SELECT 1 FROM INSTALLATION_ASSIGNMENT AS a
+        JOIN EMPLOYEE AS e ON e.EmployeeID = a.EmployeeID
+        WHERE a.InstallationID = NEW.InstallationID
+          AND e.JobRole = 'Technician' AND e.IsActive = 1
+    )
+    OR (SELECT COUNT(*) FROM INSTALLATION_ASSIGNMENT
+        WHERE InstallationID = NEW.InstallationID AND AssignmentRole = 'Lead') <> 1
+ )
+BEGIN
+    SELECT RAISE(ABORT, 'BR21: Starting requires an active technician and exactly one Lead');
+END;
+
+-- BR24: An installation must have a device before completion.
+CREATE TRIGGER installation_completion_requires_device
+BEFORE UPDATE OF InstallationStatus ON INSTALLATION
+WHEN NEW.InstallationStatus = 'Completed'
+ AND NOT EXISTS (
+    SELECT 1 FROM INSTALLED_DEVICE WHERE InstallationID = NEW.InstallationID
+ )
+BEGIN
+    SELECT RAISE(ABORT, 'BR24: Completion requires an installed device');
+END;
+
+-- BR25: An installation with device records cannot be cancelled.
+CREATE TRIGGER installation_cancel_requires_no_devices
+BEFORE UPDATE OF InstallationStatus ON INSTALLATION
+WHEN OLD.InstallationStatus <> 'Cancelled'
+ AND NEW.InstallationStatus = 'Cancelled'
+ AND EXISTS (
+    SELECT 1 FROM INSTALLED_DEVICE WHERE InstallationID = NEW.InstallationID
+ )
+BEGIN
+    SELECT RAISE(ABORT, 'BR25: Cannot cancel an installation with devices');
+END;
+
+-- BR43: Reject unreadable or future installation completion times.
+CREATE TRIGGER installation_completed_at_must_be_valid
+BEFORE UPDATE OF InstallationStatus, CompletedAt ON INSTALLATION
+WHEN NEW.CompletedAt IS NOT NULL
+ AND (datetime(NEW.CompletedAt) IS NULL
+      OR datetime(NEW.CompletedAt) > datetime('now', 'localtime'))
+BEGIN
+    SELECT RAISE(ABORT, 'BR43: Completion time must be valid and not in the future');
+END;
+-- BR18: Complete an order only when delivery and installation are done.
+CREATE TRIGGER order_completion_requires_full_delivery
+BEFORE UPDATE OF OrderStatus ON SALES_ORDER
+WHEN OLD.OrderStatus <> 'Completed' AND NEW.OrderStatus = 'Completed'
+ AND (
+    EXISTS (
+        SELECT 1 FROM ORDER_ITEM AS oi
+        WHERE oi.OrderID = NEW.OrderID
+          AND oi.Quantity > (
+              SELECT COUNT(*) FROM INSTALLED_DEVICE AS d WHERE d.OrderItemID = oi.OrderItemID
+          )
+    )
+    OR EXISTS (
+        SELECT 1 FROM INSTALLATION AS i
+        WHERE i.OrderID = NEW.OrderID AND i.InstallationStatus NOT IN ('Completed', 'Cancelled')
+    )
+ )
+BEGIN
+    SELECT RAISE(ABORT, 'BR18: Complete all non-cancelled installations and record a device for every unit');
+END;
+
+-- BR19: Cancel remaining scheduled installations before cancelling the order.
+CREATE TRIGGER order_cancellation_requires_no_history
+BEFORE UPDATE OF OrderStatus ON SALES_ORDER
+WHEN OLD.OrderStatus <> 'Cancelled' AND NEW.OrderStatus = 'Cancelled'
+ AND (
+    EXISTS (
+        SELECT 1 FROM INSTALLED_DEVICE AS d
+        JOIN ORDER_ITEM AS oi ON oi.OrderItemID = d.OrderItemID
+        WHERE oi.OrderID = NEW.OrderID
+    )
+    OR EXISTS (
+        SELECT 1 FROM INSTALLATION AS i
+        WHERE i.OrderID = NEW.OrderID AND i.InstallationStatus <> 'Cancelled'
+    )
+ )
+BEGIN
+    SELECT RAISE(ABORT, 'BR19: Cancellation requires no device records and all installations cancelled');
+END;
+-- BR17: Freeze the order site and items after fulfilment starts.
+CREATE TRIGGER order_site_locked_after_fulfilment
+BEFORE UPDATE OF SiteID ON SALES_ORDER
+WHEN OLD.SiteID <> NEW.SiteID AND OLD.OrderStatus IN ('InProgress', 'Completed')
+BEGIN
+    SELECT RAISE(ABORT, 'BR17: Order site is locked after fulfilment starts');
+END;
+
+CREATE TRIGGER order_item_update_locked_after_fulfilment
+BEFORE UPDATE OF OrderID, ProductID, Quantity, UnitSellingPrice ON ORDER_ITEM
+WHEN (NEW.OrderID <> OLD.OrderID OR NEW.ProductID <> OLD.ProductID
+      OR NEW.Quantity <> OLD.Quantity OR NEW.UnitSellingPrice <> OLD.UnitSellingPrice)
+ AND EXISTS (
+    SELECT 1 FROM SALES_ORDER
+    WHERE OrderID IN (OLD.OrderID, NEW.OrderID) AND OrderStatus IN ('InProgress', 'Completed')
+ )
+BEGIN
+    SELECT RAISE(ABORT, 'BR17: Order item is locked after fulfilment starts');
+END;
+
+CREATE TRIGGER order_item_insert_locked_after_fulfilment
+BEFORE INSERT ON ORDER_ITEM
+WHEN (SELECT OrderStatus FROM SALES_ORDER WHERE OrderID = NEW.OrderID)
+     IN ('InProgress', 'Completed')
+BEGIN
+    SELECT RAISE(ABORT, 'BR17: Cannot add items after fulfilment starts');
+END;
+
+CREATE TRIGGER order_item_delete_locked_after_fulfilment
+BEFORE DELETE ON ORDER_ITEM
+WHEN (SELECT OrderStatus FROM SALES_ORDER WHERE OrderID = OLD.OrderID)
+     IN ('InProgress', 'Completed')
+BEGIN
+    SELECT RAISE(ABORT, 'BR17: Cannot remove items after fulfilment starts');
+END;
+
+-- BR29: Keep a device linked to its original item and installation after completion.
+CREATE TRIGGER device_locked_after_installation_completed
+BEFORE UPDATE OF OrderItemID, InstallationID ON INSTALLED_DEVICE
+WHEN (NEW.OrderItemID <> OLD.OrderItemID OR NEW.InstallationID <> OLD.InstallationID)
+ AND (SELECT InstallationStatus FROM INSTALLATION WHERE InstallationID = OLD.InstallationID) = 'Completed'
+BEGIN
+    SELECT RAISE(ABORT, 'BR29: Cannot move a device after its installation is completed');
+END;
+
+-- BR27: Keep devices and their installation on the same order.
+CREATE TRIGGER installation_move_blocked_with_devices
+BEFORE UPDATE OF OrderID ON INSTALLATION
+WHEN NEW.OrderID <> OLD.OrderID
+ AND EXISTS (SELECT 1 FROM INSTALLED_DEVICE WHERE InstallationID = OLD.InstallationID)
+BEGIN
+    SELECT RAISE(ABORT, 'BR27: Cannot move an installation that has device records');
+END;
+
+-- BR30: Decommission devices rather than deleting their records.
+CREATE TRIGGER device_delete_blocked
+BEFORE DELETE ON INSTALLED_DEVICE
+BEGIN
+    SELECT RAISE(ABORT, 'BR30: Change DeviceStatus to Decommissioned instead of deleting the device');
+END;
+-- BR27: Keep an item and its devices on the same order.
+CREATE TRIGGER order_item_move_blocked_with_devices
+BEFORE UPDATE OF OrderID ON ORDER_ITEM
+WHEN OLD.OrderID <> NEW.OrderID
+ AND EXISTS (SELECT 1 FROM INSTALLED_DEVICE WHERE OrderItemID = OLD.OrderItemID)
+BEGIN
+    SELECT RAISE(ABORT, 'BR27: Cannot move an order item that has device records');
+END;
