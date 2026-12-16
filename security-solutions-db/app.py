@@ -26,7 +26,7 @@ class CustomerApp:
         self.root = root
         self.root.title("Security Solutions | Customer Studio")
         self.root.geometry("980x720")
-        self.root.minsize(820, 620)
+        self.root.minsize(820, 690)
         self.root.configure(bg=BG_TOP)
 
         self.phase = 0.0
@@ -110,7 +110,7 @@ class CustomerApp:
         )
         self.canvas.place(x=0, y=0, relwidth=1, relheight=1)
 
-        self.root.bind("<​Configure>", self._draw_gradient)
+        self.root.bind("<Configure>", self._draw_gradient)
 
     def _draw_gradient(self, _event=None):
         if not self.canvas.winfo_exists():
@@ -173,7 +173,7 @@ class CustomerApp:
 
     def _build_interface(self):
         self.shell = tk.Frame(self.root, bg=BORDER, padx=1, pady=1)
-        self.shell.place(relx=0.5, rely=0.51, anchor="center", width=690, height=590)
+        self.shell.place(relx=0.5, rely=0.51, anchor="center", width=690)
 
         self.panel = tk.Frame(self.shell, bg=PANEL)
         self.panel.pack(fill="both", expand=True)
@@ -338,11 +338,11 @@ class CustomerApp:
         ).pack(anchor="w")
 
         for entry in (self.name_entry, self.phone_entry, self.email_entry):
-            entry.bind("<​KeyRelease>", self._validate_form)
-            entry.bind("<​Return>", self._submit_if_valid)
+            entry.bind("<KeyRelease>", self._validate_form)
+            entry.bind("<Return>", self._submit_if_valid)
 
-        self.add_button.bind("<​Enter>", self._button_hover)
-        self.add_button.bind("<​Leave>", self._button_leave)
+        self.add_button.bind("<Enter>", self._button_hover)
+        self.add_button.bind("<Leave>", self._button_leave)
 
     def _make_field(self, parent, label_text, row):
         tk.Label(
