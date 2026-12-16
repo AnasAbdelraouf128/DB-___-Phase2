@@ -9,9 +9,11 @@ A database implementation based on our Phase 1 ERD and business rules.
 
 ## Repository files
 
-- `schema.sql`: tables, constraints, and selected triggers.
+- `schema.sql`: tables, constraints, and business-rule triggers.
 - `sample_data.sql`: fictional sample records.
 - `app.py`: GUI for adding a customer.
+- `tests.sql`: business-rule tests.
+- `tests_expected.txt`: expected output of the tests.
 - `.gitignore`: excludes local database files.
 
 ## Initialize the database
@@ -40,6 +42,20 @@ python app.py
 Enter a customer name, type, and phone. Email is optional. Click
 **Add Customer** to insert the record into the CUSTOMER table.
 
+## Run the tests
+
+This needs the `sqlite3` command-line tool. From the project folder:
+
+```bash
+sqlite3 :memory: ".read tests.sql" > out.txt 2>&1
+diff --strip-trailing-cr out.txt tests_expected.txt
+```
+
+No output from `diff` means the results match. The `Runtime error` lines in
+the expected file are intentional: they show invalid changes being refused.
+The expected file was generated with SQLite 3.45.1; other versions may word
+the error lines slightly differently.
+
 ## Foreign keys
 
 SQLite foreign-key enforcement is enabled per connection. Any new
@@ -51,17 +67,15 @@ PRAGMA foreign_keys = ON;
 
 ## Important limitations
 
-The schema implements basic table constraints and selected business
-rules. It does not yet enforce all Phase 1 rules, including:
+The schema enforces most Phase 1 rules through constraints and triggers.
+Known gaps:
 
-- Full permitted status transitions and automatic status updates.
-- All order confirmation, completion, and cancellation conditions.
-- Staff and lead requirements when starting work.
-- All installation and visit scheduling and completion conditions.
-- Request resolution and cancellation conditions.
-- All protections for historical records and site ownership.
-- All indirect updates that could invalidate device/order/site consistency.
-- Validation that completion timestamps are not in the future.
+- BR11: all items can still be removed from a Confirmed order before
+  fulfilment starts.
+- BR25: a device record can still be added to a Cancelled installation.
+- BR33: before an installation is completed, its device can be re-linked to
+  an order for another site while a service request still refers to it.
+- BR41: a completed maintenance visit can be deleted once its assignments
+  have been deleted.
 
-These must be implemented and tested before claiming complete
-enforcement of the Phase 1 business rules.
+The tests do not prove that there are no other gaps.
